@@ -1,0 +1,142 @@
+package cleverquery
+import json.*
+
+const FAIL: U64 = 0xffffffffffffffffu64
+const SPLIT: U64 = 524288u64
+
+// End a task before the first record that starts at or after pos.
+fun boundary(raw: &Bytes, pos: U64): U64 {
+  if (pos == 0u64 || pos >= raw.len) { return if (pos == 0u64) 0u64 else raw.len }
+  for (i in pos-1u64 until raw.len) {
+    if (raw[i] == 10u8) { return i+1u64 }
+  }
+  raw.len
+}
+
+// Most rows use the mapped bytes directly. The end of the mapping needs
+// a copy because the vector parser requires 64 bytes of readable padding.
+fun decode(raw: &Bytes, start: U64, len: U64, idx: &mut Slice<U32>, tape: &mut Slice<U64>, strs: &mut Bytes, stack: &mut Slice<U64>, tail: &mut Bytes): U64 {
+  if (start + len + 64u64 <= raw.len) {
+    return clever_json_parse(raw.sub(start,len + 64u64),len,idx,tape,strs,stack)
+  }
+  if (len + 64u64 > tail.len) { return FAIL }
+  tail.sub(0u64,len).copyFrom(raw.sub(start,len))
+  clever_json_parse(tail,len,idx,tape,strs,stack)
+}
+
+fun batch(raw: &Bytes, lo: U64, hi: U64, dst: &mut Bytes, ptr: &Bytes, format: Bool): U64 {
+  var idx: Array<U32, 2368> = [0;2368]
+  var tape: Array<U64, 4100> = [0;4100]
+  var stack: Array<U64, 2176> = [0;2176]
+  var strs: Array<U8, 4160> = [0;4160]
+  var tail: Array<U8, 2112> = [0;2112]
+  var scratch: Array<U8, 1024> = [0;1024]
+  runRange(raw,lo,hi,dst,ptr,format,2048u64,idx.sub(0u64,2368u64),tape.sub(0u64,4100u64),
+    stack.sub(0u64,2176u64),strs.sub(0u64,4160u64),tail.sub(0u64,2112u64),scratch.sub(0u64,1024u64))
+}
+
+fun runRange(raw: &Bytes, lo: U64, hi: U64, dst: &mut Bytes, ptr: &Bytes, format: Bool,
+    limit: U64, idx: &mut Slice<U32>, tape: &mut Slice<U64>, stack: &mut Slice<U64>,
+    strs: &mut Bytes, tail: &mut Bytes, scratch: &mut Bytes): U64 {
+  var pos = 0u64
+  var start = lo
+  for (i in lo until hi+1u64) {
+    if (i == hi || raw[i] == 10u8) {
+      val len = i - start
+      if (len > 0u64) {
+        if (len > limit) { return FAIL }
+        val words = decode(raw,start,len,idx,tape,strs,stack,tail)
+        if (words > tape.len) { return FAIL }
+        if (format) {
+          val m = clever_json_write(tape.sub(0u64,words),words,strs,dst.sub(pos,dst.len-pos),stack)
+          if (m >= dst.len-pos) { return FAIL }
+          pos = pos + m
+        } else {
+          val at = clever_json_pointer(tape.sub(0u64,words),words,strs,ptr,scratch)
+          if (at >= words || (tape[at] >> 56) != 34u64) { return FAIL }
+          val off = tape[at] & 0x00ffffffffffffffu64
+          val m = strs.loadLe32(off).toU64()
+          if (m >= dst.len-pos) { return FAIL }
+          dst.sub(pos,m).copyFrom(strs.sub(off+4u64,m))
+          pos = pos+m
+        }
+        dst[pos] = 10u8
+        pos = pos+1u64
+      }
+      start = i + 1u64
+    }
+  }
+  pos
+}
+
+// par for permits no heap allocation. Retry a block that does not fit
+// the fixed workspace on the caller with scratch sized to its longest row.
+fun retry(raw: &Bytes, lo: U64, hi: U64, ptr: &Bytes, format: Bool, out: &mut Out): Bool {
+  var longest = 0u64
+  var row = lo
+  for (i in lo until hi+1u64) {
+    if (i == hi || raw[i] == 10u8) {
+      if (i-row > longest) { longest = i-row }
+      row = i+1u64
+    }
+  }
+  if (longest > 4194304u64) { return false }
+  var idx = Buf<U32>.zeros(clever_json_idx_size(longest))
+  var tape = Buf<U64>.zeros(clever_json_tape_size(longest))
+  var stack = Buf<U64>.zeros(clever_json_stack_size())
+  var strs = Bytes.zeros(clever_json_strs_size(longest))
+  var tail = Bytes.zeros(longest+64u64)
+  var scratch = Bytes.zeros(ptr.len)
+  var dst = Bytes.zeros(6u64*(hi-lo)+128u64)
+  val n = runRange(raw,lo,hi,dst,ptr,format,longest,idx.sub(0u64,idx.len),
+    tape.sub(0u64,tape.len),stack.sub(0u64,stack.len),strs,tail,scratch)
+  if (n == FAIL) { return false }
+  out.write(dst.sub(0u64,n))
+  true
+}
+
+fun go(raw: &Bytes, ptr: &Bytes, format: Bool, out: &mut Out): U64 {
+  if (raw.len == 0u64) { return 0u64 }
+  val tasks = (raw.len+SPLIT-1u64)/SPLIT
+  val stride = 557056u64
+  var output = Bytes.zeros(tasks*stride)
+  var sizes = Buf<U64>.zeros(tasks)
+  par for (i, target in output.chunksExact(557056), n in sizes.chunksExact(1)) {
+    val lo = boundary(raw,i*SPLIT)
+    val hi = boundary(raw,(i+1u64)*SPLIT)
+    n[0u64] = batch(raw,lo,hi,target,ptr,format)
+  }
+  for (i in 0u64 until tasks) {
+    if (sizes[i] == FAIL) {
+      if (!retry(raw,boundary(raw,i*SPLIT),boundary(raw,(i+1u64)*SPLIT),ptr,format,out)) { return FAIL }
+    } else {
+      out.write(output.sub(i*stride,sizes[i]))
+    }
+  }
+  0u64
+}
+
+// Bound the output staging area independently of total file size.
+fun windows(raw: &Bytes, ptr: &Bytes, format: Bool, out: &mut Out): U64 {
+  var lo = 0u64
+  while (lo < raw.len) decreases (raw.len - lo) {
+    val hi = boundary(raw,lo + 33554432u64)
+    if (hi <= lo || hi-lo > 37748736u64) { return FAIL }
+    if (go(raw.sub(lo,hi-lo),ptr,format,out) == FAIL) { return FAIL }
+    lo = hi
+  }
+  0u64
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() == 0u64) { return 1u8 }
+  val path = args.bytes(0u64)
+  val format = args.len() > 1u64 && args.bytes(1u64)==b"format"
+  val ptr = if (args.len()>1u64) args.bytes(1u64) else b"/user/name"
+  val result = fs.withMappedFile(path) { raw -> windows(raw,ptr,format,out) }
+  when (result) {
+    is FileMapping.Done -> if (result.value == 0u64) 0u8 else 4u8
+    else -> 1u8
+  }
+}

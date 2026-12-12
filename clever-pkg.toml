@@ -1,0 +1,6 @@
+[registry]
+license = "Apache-2.0 WITH LLVM-exception"
+name = "cleverquery"
+version = "0.1.0"
+description = "Extract strings or compact JSON from NDJSON files."
+keywords = ["cli", "query"]

@@ -1,0 +1,9 @@
+[package]
+name = "cleverquery"
+
+[deps]
+json = { hash = "sha256:ba0be345c16ed3e49972e613295ca7a77e19c03814a3271b9d2825273455b5a3", caps = [] }  # json@0.2.0 https://pkg.cleverlang.org/tarballs/json/json-0.2.0.tar.gz
+
+[[bin]]
+name = "cleverquery"
+entry = "src/main.clvr"
